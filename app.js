@@ -52,7 +52,7 @@ const el = {
   file: $("file"), fileInfo: $("fileInfo"),
   language: $("language"), model: $("model"), models: $("models"), modelSelect: $("modelSelect"),
   chunkMin: $("chunkMin"), concurrency: $("concurrency"), bitrate: $("bitrate"),
-  speakers: $("speakers"), timestamps: $("timestamps"),
+  speakers: $("speakers"), timestamps: $("timestamps"), hint: $("hint"),
   start: $("start"), test: $("test"), cancel: $("cancel"),
   progressCard: $("progressCard"), statusText: $("statusText"), statusPct: $("statusPct"),
   progress: $("progress"), chunkList: $("chunkList"), error: $("error"),
@@ -123,6 +123,7 @@ function readSettings() {
     bitrate: Number(el.bitrate.value) === 48 ? 48 : 32,
     speakers: el.speakers.checked,
     timestamps: el.timestamps.checked,
+    hint: el.hint.value.trim(),
   };
 }
 function saveSettings() {
@@ -143,6 +144,7 @@ function loadSettings() {
     if (s.bitrate) el.bitrate.value = String(s.bitrate);
     el.speakers.checked = !!s.speakers;
     el.timestamps.checked = s.timestamps !== false;
+    if (s.hint) el.hint.value = s.hint;
   } catch { /* ignore */ }
 }
 
@@ -221,6 +223,7 @@ function buildPrompt(s) {
     `Keep filler words and repetitions as spoken. If a part is inaudible, write [inaudible]. ` +
     `If there is no speech, output nothing. `;
   if (s.speakers) p += `Start a new line each time the speaker changes and prefix it with a label like "Speaker 1:", "Speaker 2:". `;
+  if (s.hint) p += `Context (use it to spell names and technical terms correctly; do not add it to the transcript): ${s.hint}. `;
   p += `Output only the transcript, with no introduction, notes, timestamps, or formatting.`;
   return p;
 }
@@ -300,6 +303,8 @@ async function callTranscription(chunk, s, apiKey, signal) {
   const body = { model: s.model, input_audio: { data: toBase64(chunk.audio), format: "mp3" } };
   const code = langCode(s.language);
   if (code) body.language = code;
+  // Vocabulary/context hint, only for model families documented to accept `prompt` (others might reject unknown fields).
+  if (s.hint && /^openai\/|whisper|voxtral/i.test(s.model)) body.prompt = s.hint;
   const json = await postJSON(STT_URL, body, apiKey, signal);
   const text = String(json.text ?? json.transcript ?? "").trim();
   return { text, truncated: false, cost: json.usage?.cost, timing: json.__timing };
@@ -1105,7 +1110,7 @@ el.toggleKey.addEventListener("click", () => {
 });
 el.clearKey.addEventListener("click", () => { store.del(LS.key); el.apiKey.value = ""; });
 el.apiKey.addEventListener("change", () => store.set(LS.key, el.apiKey.value.trim()));
-for (const x of [el.language, el.model, el.chunkMin, el.concurrency, el.bitrate, el.speakers, el.timestamps]) x.addEventListener("change", saveSettings);
+for (const x of [el.hint, el.language, el.model, el.chunkMin, el.concurrency, el.bitrate, el.speakers, el.timestamps]) x.addEventListener("change", saveSettings);
 el.timestamps.addEventListener("change", () => { if (job) { job.settings.timestamps = el.timestamps.checked; el.transcript.textContent = buildTranscript(); } });
 
 el.file.addEventListener("change", () => {
