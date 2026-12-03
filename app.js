@@ -22,13 +22,14 @@ const KNOWN_STT = [
   { id: "microsoft/mai-transcribe-2", name: "Microsoft MAI-Transcribe 2" },
   { id: "openai/whisper-1", name: "OpenAI Whisper-1" },
 ];
+const DEFAULT_MODEL = "google/gemini-3.5-flash-lite";
 const KNOWN_CHAT_AUDIO = [
-  { id: "google/gemini-2.5-flash", name: "Gemini 2.5 Flash" },
-  { id: "google/gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+  { id: "google/gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite" },
+  { id: "google/gemini-3.8-flash", name: "Gemini 3.8 Flash" },
   { id: "google/gemini-2.5-flash-lite", name: "Gemini 2.5 Flash Lite" },
 ];
 // Checked by default in the Comparison tab
-const COMPARE_DEFAULT = ["google/gemini-2.5-flash", "nvidia/nemotron-3.5-transcribe", "elevenlabs/scribe-v2",
+const COMPARE_DEFAULT = [DEFAULT_MODEL, "nvidia/nemotron-3.5-transcribe", "elevenlabs/scribe-v2",
   "elevenlabs/scribe-v2-medical", "openai/whisper-large-v3-turbo", "openai/gpt-4o-mini-transcribe"];
 const sttIds = new Set(KNOWN_STT.map((m) => m.id));
 function isSttModel(id) {
@@ -42,7 +43,9 @@ const OVERLAP_SEC = 5;          // each chunk starts 5 s before its nominal star
 const MIN_TAIL_SEC = 30;        // a final piece shorter than this is merged into the previous chunk
 const MAX_RETRIES = 3;          // retries after the first attempt
 const MIN_SPLIT_SEC = 60;       // a looping chunk longer than this is split in half and redone
+const MAX_SPLIT_DEPTH = 4;      // hard cap on recursive splits even if duration header lies
 const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_RETRY_AFTER_MS = 2 * 60 * 1000;
 const LS = { key: "transcriptor:apiKey", settings: "transcriptor:settings", last: "transcriptor:last", cmp: "transcriptor:compareModels",
   report: "transcriptor:lastReport" };
 
@@ -77,7 +80,12 @@ const store = {
 
 // ---------- state ----------
 let ffmpeg = null;
-let ffmpegLog = [];
+let ffmpegLoading = null;
+let ffmpegGen = 0;
+let ffmpegQueue = Promise.resolve();
+let ffmpegBusy = 0;
+let activeLogSink = null;
+let chunkTempSeq = 0;
 let job = null; // { fileName, settings, chunks, abort, running }
 let wakeLock = null;
 
@@ -96,10 +104,15 @@ const sleep = (ms, signal) => new Promise((res, rej) => {
   signal?.addEventListener("abort", () => { clearTimeout(t); rej(new DOMException("Aborted", "AbortError")); }, { once: true });
 });
 function toBase64(bytes) {
+  if (typeof bytes.toBase64 === "function") return bytes.toBase64();
   let bin = "";
   const step = 0x8000;
   for (let i = 0; i < bytes.length; i += step) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
   return btoa(bin);
+}
+function audioBase64(chunk) {
+  if (!chunk._b64) chunk._b64 = toBase64(chunk.audio);
+  return chunk._b64;
 }
 function isMemoryError(err) {
   const m = String(err?.message || err || "").toLowerCase();
@@ -117,7 +130,7 @@ function friendlyError(err) {
 function readSettings() {
   return {
     language: el.language.value.trim() || "Indonesian",
-    model: el.model.value.trim() || "google/gemini-2.5-flash",
+    model: el.model.value.trim() || DEFAULT_MODEL,
     chunkSec: Math.min(30, Math.max(1, Number(el.chunkMin.value) || 5)) * 60,
     concurrency: Number(el.concurrency.value) === 1 ? 1 : 2,
     bitrate: Number(el.bitrate.value) === 48 ? 48 : 32,
@@ -128,7 +141,7 @@ function readSettings() {
 }
 function saveSettings() {
   const s = readSettings();
-  store.set(LS.settings, JSON.stringify({ ...s, chunkMin: s.chunkSec / 60, v: 2 }));
+  store.set(LS.settings, JSON.stringify({ ...s, chunkMin: s.chunkSec / 60, v: 3 }));
 }
 function loadSettings() {
   const key = store.get(LS.key);
@@ -137,6 +150,7 @@ function loadSettings() {
     const s = JSON.parse(store.get(LS.settings) || "null");
     if (!s) return;
     if ((s.v || 1) < 2) { delete s.chunkMin; delete s.concurrency; } // new defaults after the loop fix
+    if ((s.v || 1) < 3 && (s.model === "google/gemini-2.5-flash" || s.model === "google/gemini-2.5-pro")) s.model = DEFAULT_MODEL; // retired Dec 2026
     if (s.language) el.language.value = s.language;
     if (s.model) el.model.value = s.model;
     if (s.chunkMin) el.chunkMin.value = s.chunkMin;
@@ -149,22 +163,57 @@ function loadSettings() {
 }
 
 // ---------- ffmpeg ----------
-async function getFFmpeg() {
+async function getFFmpeg(onStatus = setStatus) {
   if (ffmpeg) return ffmpeg;
-  setStatus("Loading audio engine (≈31 MB, first time only)…");
-  const f = new FFmpeg();
-  f.on("log", ({ message }) => {
-    ffmpegLog.push(message);
-    if (ffmpegLog.length > 400) ffmpegLog.splice(0, 200);
-  });
-  const base = new URL("./vendor/core/", import.meta.url).href;
-  await f.load({ coreURL: base + "ffmpeg-core.js", wasmURL: base + "ffmpeg-core.wasm" });
-  ffmpeg = f;
-  return f;
+  if (ffmpegLoading) return ffmpegLoading;
+  const gen = ffmpegGen;
+  onStatus("Loading audio engine (≈31 MB, first time only)…");
+  ffmpegLoading = (async () => {
+    const f = new FFmpeg();
+    f.on("log", ({ message }) => {
+      if (activeLogSink) {
+        activeLogSink.push(message);
+        if (activeLogSink.length > 500) activeLogSink.splice(0, 250);
+      }
+    });
+    const base = new URL("./vendor/core/", import.meta.url).href;
+    await f.load({ coreURL: base + "ffmpeg-core.js", wasmURL: base + "ffmpeg-core.wasm" });
+    if (gen !== ffmpegGen) {
+      try { f.terminate(); } catch { /* ignore */ }
+      throw new DOMException("Aborted", "AbortError");
+    }
+    ffmpeg = f;
+    return f;
+  })().finally(() => { if (gen === ffmpegGen) ffmpegLoading = null; });
+  return ffmpegLoading;
 }
 function killFFmpeg() {
+  ffmpegGen++;
+  ffmpegLoading = null;
   if (ffmpeg) { try { ffmpeg.terminate(); } catch { /* ignore */ } }
   ffmpeg = null;
+}
+function withFFmpeg(fn) {
+  const task = async () => {
+    ffmpegBusy++;
+    try { return await fn(); }
+    finally { ffmpegBusy--; }
+  };
+  const p = ffmpegQueue.then(task, task);
+  ffmpegQueue = p.catch(() => {});
+  return p;
+}
+async function execWithLog(f, args) {
+  return withFFmpeg(async () => {
+    const lines = [];
+    activeLogSink = lines;
+    try {
+      const code = await f.exec(args);
+      return { code, lines };
+    } finally {
+      activeLogSink = null;
+    }
+  });
 }
 async function safeDelete(f, path) { try { await f.deleteFile(path); } catch { /* ignore */ } }
 
@@ -184,7 +233,8 @@ async function attachInput(f, file) {
   } catch { /* exists */ }
   try {
     const named = new File([file], "input" + ext, { type: file.type });
-    await f.mount("WORKERFS", { files: [named] }, "/in");
+    const ok = await f.mount("WORKERFS", { files: [named] }, "/in");
+    if (!ok) throw new Error("WORKERFS unavailable");
     return { path: "/in/input" + ext, cleanup: async () => { try { await f.unmount("/in"); } catch { /* ignore */ } } };
   } catch {
     const path = "/input" + ext;
@@ -196,12 +246,12 @@ async function attachInput(f, file) {
 
 /** Run ffmpeg; throw with the tail of the log if it fails. */
 async function run(f, args) {
-  const from = ffmpegLog.length;
-  const code = await f.exec(args);
+  const { code, lines } = await execWithLog(f, args);
   if (code !== 0) {
-    const tail = ffmpegLog.slice(from).slice(-6).join("\n");
+    const tail = lines.slice(-6).join("\n");
     throw new Error("ffmpeg failed (code " + code + "):\n" + tail);
   }
+  return lines;
 }
 
 function planChunks(duration, chunkSec) {
@@ -248,6 +298,15 @@ class HttpError extends Error {
   constructor(msg, status, retryable, retryAfterMs) { super(msg); this.status = status; this.retryable = retryable; this.retryAfterMs = retryAfterMs; }
 }
 
+function parseRetryAfter(val) {
+  if (!val) return 0;
+  const sec = Number(val);
+  if (Number.isFinite(sec) && sec > 0) return Math.min(sec * 1000, MAX_RETRY_AFTER_MS);
+  const dt = Date.parse(val);
+  if (Number.isFinite(dt)) return Math.min(Math.max(0, dt - Date.now()), MAX_RETRY_AFTER_MS);
+  return 0;
+}
+
 async function postJSON(url, body, apiKey, signal) {
   const sig = combineSignals(signal, REQUEST_TIMEOUT_MS);
   const payload = JSON.stringify(body);
@@ -271,7 +330,14 @@ async function postJSON(url, body, apiKey, signal) {
   }
   const tHeaders = performance.now();
   let text = "";
-  try { text = await res.text(); } finally { sig.done(); }
+  try {
+    text = await res.text();
+  } catch (e) {
+    if (signal.aborted) throw e;
+    throw new HttpError(e?.name === "TimeoutError" || e?.name === "AbortError" ? "Request timed out while reading response" : "Network error while reading response: " + (e?.message || e), 0, true);
+  } finally {
+    sig.done();
+  }
   const tEnd = performance.now();
   let json = null;
   try { json = JSON.parse(text); } catch { /* non-JSON */ }
@@ -279,14 +345,13 @@ async function postJSON(url, body, apiKey, signal) {
   if (!res.ok || json?.error) {
     const status = res.ok ? Number(json?.error?.code) || 500 : res.status;
     const msg = json?.error?.message || text.slice(0, 300) || res.statusText;
-    const ra = Number(res.headers.get("retry-after"));
     const retryable = status === 408 || status === 429 || status >= 500 || status === 0;
     let hint = "";
     if (status === 401) hint = " — check your API key.";
     else if (status === 402) hint = " — your OpenRouter credits are too low.";
     else if (status === 400 || status === 404) hint = " — the model may not accept audio input (or the model name is wrong). Try another model.";
     else if (status === 413) hint = " — chunk too large; lower the chunk length.";
-    throw new HttpError(`HTTP ${status}: ${msg}${hint}`, status, retryable, Number.isFinite(ra) && ra > 0 ? ra * 1000 : 0);
+    throw new HttpError(`HTTP ${status}: ${msg}${hint}`, status, retryable, parseRetryAfter(res.headers.get("retry-after")));
   }
   json = json || {};
   // upload + model processing happen before the response headers arrive; reading the body is the download
@@ -300,14 +365,16 @@ async function callOpenRouter(chunk, s, apiKey, signal) {
 
 /** Dedicated speech-to-text models: POST /audio/transcriptions → { text, usage } */
 async function callTranscription(chunk, s, apiKey, signal) {
-  const body = { model: s.model, input_audio: { data: toBase64(chunk.audio), format: "mp3" } };
+  const body = { model: s.model, input_audio: { data: audioBase64(chunk), format: "mp3" } };
   const code = langCode(s.language);
   if (code) body.language = code;
-  // Vocabulary/context hint, only for model families documented to accept `prompt` (others might reject unknown fields).
-  if (s.hint && /^openai\/|whisper|voxtral/i.test(s.model)) body.prompt = s.hint;
+  // OpenRouter forwards top-level `prompt` for OpenAI/Whisper/Alibaba/AssemblyAI (but gpt-4o-transcribe-diarize rejects it).
+  if (s.hint && !/diarize/i.test(s.model) && /^openai\/|whisper|alibaba|qwen|assemblyai/i.test(s.model)) body.prompt = s.hint;
   const json = await postJSON(STT_URL, body, apiKey, signal);
-  const text = String(json.text ?? json.transcript ?? "").trim();
-  return { text, truncated: false, cost: json.usage?.cost, timing: json.__timing };
+  const raw = json.text ?? json.transcript;
+  if (typeof raw !== "string") throw new HttpError("Transcription endpoint returned an empty or invalid response", 200, true);
+  const text = raw.trim();
+  return { text, truncated: false, cost: json.usage?.cost, timing: json.__timing, outTokens: json.usage?.output_tokens };
 }
 
 /** Audio-capable chat models (Gemini etc.): prompt + input_audio part */
@@ -321,7 +388,7 @@ async function callChat(chunk, s, apiKey, signal) {
       role: "user",
       content: [
         { type: "text", text: buildPrompt(s) },
-        { type: "input_audio", input_audio: { data: toBase64(chunk.audio), format: "mp3" } },
+        { type: "input_audio", input_audio: { data: audioBase64(chunk), format: "mp3" } },
       ],
     }],
   };
@@ -360,16 +427,24 @@ async function transcribeChunk(chunk, s, apiKey, signal, onUpdate = render) {
 }
 
 // ---------- repetition-loop detection ----------
-/** Finds a phrase (1–12 words) repeated back to back many times. Returns {start,end} char range or null. */
+/** Finds a phrase (1–40 words) repeated back to back many times. Returns {start,end} char range or null. */
 export function findLoop(text) {
   const toks = [...text.matchAll(/\S+/g)].map((m) => ({ w: norm(m[0]), s: m.index, e: m.index + m[0].length })).filter((t) => t.w);
   const w = toks.map((t) => t.w);
-  for (let n = 1; n <= 12; n++) {
-    const minReps = n === 1 ? 10 : n === 2 ? 7 : 5; // "sampai sampai sampai" is fine; 10× is not
+  if (w.length < 25) return null;
+  const maxN = Math.min(40, Math.floor(w.length / 4));
+  for (let n = 1; n <= maxN; n++) {
+    const minReps = n === 1 ? 10 : n === 2 ? 7 : n <= 12 ? 5 : 4; // "sampai sampai sampai" is fine; 10× is not
     for (let i = 0; i + 2 * n <= w.length; i++) {
       let reps = 1;
       let j = i + n;
-      while (j + n <= w.length && w.slice(j, j + n).every((x, k) => x === w[i + k])) { reps++; j += n; }
+      while (j + n <= w.length) {
+        let match = true;
+        for (let k = 0; k < n; k++) if (w[j + k] !== w[i + k]) { match = false; break; }
+        if (!match) break;
+        reps++;
+        j += n;
+      }
       if (reps >= minReps && reps * n >= 25) return { start: toks[i].s, keepEnd: toks[i + n - 1].e, end: toks[j - 1].e, reps };
       if (reps > 1) i = j - n; // skip past this run
     }
@@ -390,13 +465,15 @@ function chunkSeconds(c) {
 }
 
 /** Cut a chunk's audio in two (with the usual overlap) and put both halves in its place. */
-async function splitChunk(c) {
+async function splitChunk(c, signal) {
   const f = await getFFmpeg();
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   const total = chunkSeconds(c);
   const mid = c.nominal + Math.round((c.start + total - c.nominal) / 2);
   const relMid = mid - c.start;
   const id = Math.random().toString(36).slice(2);
-  await f.writeFile(`/split${id}.mp3`, c.audio);
+  // Copy before writeFile because @ffmpeg/ffmpeg transfers (detaches) the Uint8Array's buffer to the worker.
+  await f.writeFile(`/split${id}.mp3`, c.audio.slice());
   const cut = async (from, dur, out) => {
     const args = ["-hide_banner", "-ss", String(from), "-i", `/split${id}.mp3`];
     if (dur != null) args.push("-t", String(dur));
@@ -408,13 +485,27 @@ async function splitChunk(c) {
   };
   try {
     const a = await cut(0, relMid, `/a${id}.mp3`);
-    const b = await cut(relMid - OVERLAP_SEC, null, `/b${id}.mp3`);
-    const base = { status: "ready", text: "", error: "", warn: "", attempts: 0, splitDepth: (c.splitDepth || 0) + 1 };
-    const first = { ...base, nominal: c.nominal, start: c.start, end: mid, audio: a };
-    const second = { ...base, nominal: mid, start: mid - OVERLAP_SEC, end: c.end, audio: b };
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const b = await cut(Math.max(0, relMid - OVERLAP_SEC), null, `/b${id}.mp3`);
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const makeHalf = (nominal, start, end, audio) => {
+      const empty = audio.length < 1000;
+      return {
+        status: empty ? "done" : "ready", text: "", error: "",
+        warn: empty ? "no audio in this range" : "",
+        attempts: 0, splitDepth: (c.splitDepth || 0) + 1,
+        nominal, start, end, audio: empty ? null : audio,
+      };
+    };
+    const first = makeHalf(c.nominal, c.start, mid, a);
+    const second = makeHalf(mid, mid - OVERLAP_SEC, c.end, b);
     const i = job.chunks.indexOf(c);
+    if (i === -1) return [];
     job.chunks.splice(i, 1, first, second);
     job.chunks.forEach((x, k) => { x.index = k; });
+    c.audio = null;
+    c._b64 = null;
+    job.wake?.();
     return [first, second];
   } finally {
     await safeDelete(f, `/split${id}.mp3`);
@@ -426,9 +517,17 @@ const norm = (w) => w.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
 /** Remove from the start of `next` the words that repeat the end of `prev` (the 5 s overlap). */
 export function trimOverlap(prev, next) {
+  const WINDOW = 2500;
+  let prevTail = prev;
+  if (prev.length > WINDOW) {
+    prevTail = prev.slice(-WINDOW);
+    const ws = prevTail.search(/\s/);
+    if (ws >= 0) prevTail = prevTail.slice(ws + 1);
+  }
+  const nextHead = next.length > WINDOW ? next.slice(0, WINDOW) : next;
   const tokensOf = (t) => [...t.matchAll(/\S+/g)].map((m) => ({ w: norm(m[0]), end: m.index + m[0].length })).filter((x) => x.w);
-  const p = tokensOf(prev).slice(-60).map((x) => x.w);
-  const n = tokensOf(next).slice(0, 60);
+  const p = tokensOf(prevTail).slice(-60).map((x) => x.w);
+  const n = tokensOf(nextHead).slice(0, 60);
   const nw = n.map((x) => x.w);
   let best = null;
   for (let k = Math.min(p.length, nw.length, 40); k >= 3 && !best; k--) {
@@ -514,9 +613,10 @@ function render() {
   el.error.textContent = msgs.join("\n");
 
   el.resultCard.hidden = done === 0 && failed.length === 0;
-  el.transcript.textContent = buildTranscript();
-  el.retry.hidden = job.running || failed.length === 0 || failed.some((c) => !c.audio);
-  persist();
+  const transcript = buildTranscript();
+  el.transcript.textContent = transcript;
+  el.retry.hidden = job.running || failed.length === 0 || failed.some((c) => !(c.audio?.byteLength > 0));
+  persist(transcript);
 }
 
 function fmtDur(ms) {
@@ -539,11 +639,14 @@ function timingSummary() {
   return parts.join(" · ");
 }
 
-function persist() {
+function persist(text) {
   if (!job) return;
   const done = job.chunks.some((c) => c.status === "done");
   if (!done) return;
-  store.set(LS.last, JSON.stringify({ fileName: job.fileName, savedAt: Date.now(), text: buildTranscript() }));
+  const out = text ?? buildTranscript();
+  if (out === job.lastPersisted) return;
+  job.lastPersisted = out;
+  store.set(LS.last, JSON.stringify({ fileName: job.fileName, savedAt: Date.now(), text: out }));
 }
 
 function setBusy(busy) {
@@ -551,6 +654,7 @@ function setBusy(busy) {
   el.test.disabled = busy;
   el.cmpRun.disabled = busy;
   el.file.disabled = busy;
+  el.cmpFile.disabled = busy;
   el.cancel.hidden = !busy;
   el.retry.disabled = busy;
 }
@@ -559,7 +663,7 @@ async function requestWakeLock() {
   try { if ("wakeLock" in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request("screen"); wakeLock?.addEventListener("release", () => { wakeLock = null; }); } catch { /* not supported or denied */ }
 }
 function releaseWakeLock() { try { wakeLock?.release(); } catch { /* ignore */ } wakeLock = null; }
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && job?.running) requestWakeLock(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && (job?.running || cmp.running)) requestWakeLock(); });
 
 // ---------- pipeline ----------
 async function prepareAudio(file, s, signal) {
@@ -569,21 +673,27 @@ async function prepareAudio(file, s, signal) {
   const input = await attachInput(f, file);
   let src = input.path;
   let cleanupFull = null;
+  let alreadyEncoded = false;
   try {
     // 1) duration from the container header
-    const from = ffmpegLog.length;
-    try { await f.exec(["-hide_banner", "-i", src]); } catch { /* ffmpeg exits non-zero without output; fine */ }
-    let duration = parseDuration(ffmpegLog.slice(from));
+    const probe = await execWithLog(f, ["-hide_banner", "-i", src]).catch(() => ({ lines: [] }));
+    let duration = parseDuration(probe.lines);
 
-    // 2) fallback: no duration in header → convert everything once, measure the CBR mp3
+    // 2) fallback: no duration in header → convert everything once to target CBR mp3, then cut with -c copy
     if (!duration) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       setStatus("Converting audio (duration unknown in file header)…", 2);
       await run(f, ["-hide_banner", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", s.bitrate + "k", "/full.mp3"]);
       await input.cleanup();
       src = "/full.mp3";
+      alreadyEncoded = true;
       cleanupFull = () => safeDelete(f, "/full.mp3");
-      const data = await f.readFile("/full.mp3");
-      duration = (data.length * 8) / (s.bitrate * 1000);
+      const probeFull = await execWithLog(f, ["-hide_banner", "-i", src]).catch(() => ({ lines: [] }));
+      duration = parseDuration(probeFull.lines);
+      if (!duration) {
+        const data = await f.readFile("/full.mp3");
+        duration = (data.length * 8) / (s.bitrate * 1000);
+      }
     }
     if (!duration || duration < 0.5) throw new Error("Could not read any audio from this file.");
 
@@ -593,14 +703,17 @@ async function prepareAudio(file, s, signal) {
     if (job.testOnly) job.chunks = job.chunks.slice(0, Math.ceil(job.chunks.length / 5));
     render();
 
-    // 3) cut + encode chunk by chunk (mono, 16 kHz, CBR mp3); transcription starts as soon as chunk 1 is ready
-    for (const c of job.chunks) {
+    // 3) cut (+ encode if needed) chunk by chunk; snapshot the initial list so splitChunk splicing job.chunks never re-visits a chunk
+    const planned = [...job.chunks];
+    for (const c of planned) {
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (c.status !== "pending") continue;
       c.status = "preparing"; render();
-      const out = `/chunk${c.index}.mp3`;
+      const out = `/chunk_${++chunkTempSeq}.mp3`;
       const args = ["-hide_banner", "-ss", String(c.start), "-i", src];
       if (c.end != null) args.push("-t", String(c.end - c.start));
-      args.push("-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", s.bitrate + "k", "-map_metadata", "-1", out);
+      if (alreadyEncoded) args.push("-c", "copy", "-map_metadata", "-1", out);
+      else args.push("-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", s.bitrate + "k", "-map_metadata", "-1", out);
       await run(f, args);
       c.audio = await f.readFile(out);
       await safeDelete(f, out);
@@ -629,21 +742,23 @@ async function workerLoop(s, apiKey, signal, onlyIdx) {
     try {
       const r = await transcribeChunk(next, s, apiKey, signal);
       const looped = !!findLoop(r.text);
-      if ((looped || r.truncated) && chunkSeconds(next) > MIN_SPLIT_SEC && next.audio) {
+      if ((looped || r.truncated) && chunkSeconds(next) > MIN_SPLIT_SEC && (next.splitDepth || 0) < MAX_SPLIT_DEPTH && next.audio?.byteLength > 0) {
         // The model got stuck repeating itself (or ran out of output). Redo this part as two shorter pieces.
         next.status = "preparing"; next.error = "model repeated itself — splitting into shorter pieces"; render();
-        const parts = await splitChunk(next);
+        const parts = await splitChunk(next, signal);
         if (onlyIdx) parts.forEach((p) => onlyIdx.add(p));
         render();
         continue;
       }
       next.text = looped ? collapseLoops(r.text) : r.text;
       next.status = "done";
+      next.audio = null;
+      next._b64 = null;
       next.warn = looped ? "model got stuck repeating a phrase even on a short piece — repeats removed, some words may be missing"
         : r.truncated ? "output was cut off by the model's length limit — lower the chunk length and retry" : "";
       if (!r.text) next.warn = "model returned no speech for this chunk";
     } catch (e) {
-      if (signal.aborted) { next.status = "ready"; return; }
+      if (signal.aborted) { next.status = next.audio?.byteLength > 0 ? "ready" : "pending"; return; }
       next.status = "failed";
       next.error = friendlyError(e);
     }
@@ -654,6 +769,7 @@ async function workerLoop(s, apiKey, signal, onlyIdx) {
 async function start({ retryOnly = false, testOnly = false } = {}) {
   const apiKey = el.apiKey.value.trim();
   if (!apiKey) { alert("Paste your OpenRouter API key first."); el.apiKey.focus(); return; }
+  if (cmp.running) { alert("Wait for the current comparison to finish first."); return; }
   store.set(LS.key, apiKey);
   saveSettings();
 
@@ -661,12 +777,13 @@ async function start({ retryOnly = false, testOnly = false } = {}) {
   if (retryOnly) {
     if (!job) return;
     job.settings = { ...readSettings(), chunkSec: job.settings.chunkSec, bitrate: job.settings.bitrate, timestamps: el.timestamps.checked };
-    onlyIdx = new Set(job.chunks.filter((c) => c.status === "failed" && c.audio));
+    onlyIdx = new Set(job.chunks.filter((c) => c.status === "failed" && c.audio?.byteLength > 0));
+    if (!onlyIdx.size) return;
     for (const c of onlyIdx) { c.status = "ready"; c.error = ""; }
   } else {
     const file = el.file.files?.[0];
     if (!file) { alert("Choose an audio file first."); return; }
-    job = { fileName: file.name, file, settings: readSettings(), chunks: [], running: true, prepDone: false, testOnly };
+    job = { fileName: file.name, file, settings: readSettings(), chunks: [], running: true, prepDone: false, testOnly, lastPersisted: "" };
   }
 
   document.getElementById("restoredNote")?.remove();
@@ -723,7 +840,7 @@ async function start({ retryOnly = false, testOnly = false } = {}) {
   setBusy(false);
   releaseWakeLock();
   if (abort.signal.aborted) {
-    for (const c of job.chunks) if (c.status === "running" || c.status === "preparing") c.status = c.audio ? "ready" : "pending";
+    for (const c of job.chunks) if (c.status === "running" || c.status === "preparing") c.status = c.audio?.byteLength > 0 ? "ready" : "pending";
     render();
     el.statusText.textContent = "Cancelled";
     return;
@@ -734,8 +851,8 @@ async function start({ retryOnly = false, testOnly = false } = {}) {
 function cancel() {
   if (!job?.running) return;
   job.abort?.abort();
-  // ffmpeg can't be interrupted mid-exec; terminate and reload on next run
-  if (!job.prepDone) killFFmpeg();
+  // ffmpeg can't be interrupted mid-exec (either prepareAudio or splitChunk); terminate and reload on next run
+  if (!job.prepDone || ffmpegBusy > 0) killFFmpeg();
 }
 
 // ---------- model catalog ----------
@@ -790,12 +907,18 @@ function showModelKind() {
 async function loadModelList() {
   const get = async (url) => { try { const r = await fetch(url); return r.ok ? (await r.json()).data || [] : []; } catch { return []; } };
   const [all, stt] = await Promise.all([get(MODELS_URL), get(MODELS_URL + "?output_modalities=transcription")]);
-  for (const m of all) {
-    if ((m.architecture?.input_modalities || []).includes("audio") && !catalog.has(m.id)) catalog.set(m.id, { id: m.id, name: m.name || m.id, stt: false });
+  const liveChat = all.filter((m) => (m.architecture?.input_modalities || []).includes("audio"));
+  if (liveChat.length) {
+    for (const [id, entry] of catalog) if (!entry.stt && !cmp.extra.includes(id)) catalog.delete(id);
+    for (const m of liveChat) if (!catalog.has(m.id)) catalog.set(m.id, { id: m.id, name: m.name || m.id, stt: false });
   }
-  for (const m of stt) {
-    sttIds.add(m.id);
-    catalog.set(m.id, { id: m.id, name: m.name || m.id, stt: true });
+  if (stt.length) {
+    for (const [id, entry] of catalog) if (entry.stt && !cmp.extra.includes(id)) catalog.delete(id);
+    sttIds.clear();
+    for (const m of stt) {
+      sttIds.add(m.id);
+      catalog.set(m.id, { id: m.id, name: m.name || m.id, stt: true });
+    }
   }
   refreshModelUI();
 }
@@ -825,6 +948,7 @@ for (const id of cmp.extra) if (!catalog.has(id)) catalog.set(id, { id, name: id
 const saveCmp = () => store.set(LS.cmp, JSON.stringify({ selected: [...cmp.selected], extra: cmp.extra }));
 
 function renderCompareModels() {
+  const prevScroll = el.cmpModels.scrollTop;
   el.cmpModels.innerHTML = "";
   const list = [...catalog.values()].sort((x, y) =>
     Number(cmp.selected.has(y.id)) - Number(cmp.selected.has(x.id)) || Number(x.stt) - Number(y.stt) || x.name.localeCompare(y.name));
@@ -845,10 +969,15 @@ function renderCompareModels() {
     row.append(cb, name, tag);
     el.cmpModels.appendChild(row);
   }
+  el.cmpModels.scrollTop = prevScroll;
 }
 
 function parseMmSs(v) {
-  const parts = String(v).trim().split(":").map((x) => Number(x));
+  const raw = String(v).trim();
+  if (!raw) return null;
+  const rawParts = raw.split(":");
+  if (rawParts.length > 3 || rawParts.some((x) => !/^\d+(?:\.\d+)?$/.test(x.trim()))) return null;
+  const parts = rawParts.map((x) => Number(x));
   if (parts.some((x) => !Number.isFinite(x) || x < 0)) return null;
   return parts.reduce((acc, x) => acc * 60 + x, 0);
 }
@@ -908,6 +1037,8 @@ function reportFileName(ext) {
 }
 /** Keep the latest report so it survives a reload (phones often reload background tabs). */
 function saveLastReport() {
+  const rows = sortedRows();
+  if (!rows.some((r) => r.status !== "failed") && loadLastReport()) return;
   const text = buildReport();
   store.set(LS.report, JSON.stringify({ text, name: reportFileName("md"), when: Date.now() }));
   showLastReport();
@@ -925,19 +1056,23 @@ function buildReport() {
   const m = cmp.meta || {};
   const rows = sortedRows();
   const f = (x, d = 2) => (x == null || Number.isNaN(x) ? "" : Number(x).toFixed(d));
+  const cell = (v) => String(v ?? "").replace(/\s+/g, " ").replace(/\|/g, "/").trim();
   const lines = [
     "# Transcription model comparison",
     `File: ${m.fileName || "?"}`,
     `Snippet ${fmtTime(m.from || 0)}–${fmtTime((m.from || 0) + (m.realLen || 0))} (${m.realLen} s), language ${m.language}, ` +
       `${m.serial ? "one model at a time" : "3 models in parallel"}, ${m.when ? m.when.toISOString() : ""}`,
+  ];
+  if (m.hint) lines.push(`Hint: ${m.hint}`);
+  lines.push(
     "",
     "| # | Model | Total s | × realtime | Server s | Download s | Attempts | Words | Output tok | Cost $ | Provider | Note |",
     "|---|---|---|---|---|---|---|---|---|---|---|---|",
-  ];
+  );
   rows.forEach((r, i) => {
-    lines.push(`| ${i + 1} | ${r.model} | ${f(r.totalS)} | ${f(r.rtf, 1)} | ${f(r.serverS)} | ${f(r.readS)} | ${r.attempts ?? ""} | ${r.words ?? ""} | ` +
-      `${r.outTokens ?? ""}${r.reasoningTokens ? ` (${r.reasoningTokens} thinking)` : ""} | ${r.cost != null ? f(r.cost, 5) : ""} | ${r.provider || ""} | ` +
-      `${r.status === "failed" ? "FAILED: " + (r.error || "").replace(/\|/g, "/") : r.status === "loop" ? "looped" : ""} |`);
+    lines.push(`| ${i + 1} | ${cell(r.model)} | ${f(r.totalS)} | ${f(r.rtf, 1)} | ${f(r.serverS)} | ${f(r.readS)} | ${r.attempts ?? ""} | ${r.words ?? ""} | ` +
+      `${r.outTokens ?? ""}${r.reasoningTokens ? ` (${r.reasoningTokens} thinking)` : ""} | ${r.cost != null ? f(r.cost, 5) : ""} | ${cell(r.provider)} | ` +
+      `${r.status === "failed" ? "FAILED: " + cell(r.error) : r.status === "loop" ? "looped" : ""} |`);
   });
   for (const r of rows) if (r.text) lines.push("", `## ${r.model}`, "", r.text);
   return lines.join("\n");
@@ -949,7 +1084,7 @@ async function runComparison() {
   store.set(LS.key, apiKey);
   const file = el.cmpFile.files?.[0] || el.file.files?.[0];
   if (!file) { alert("Choose an audio file first."); return; }
-  const models = [...cmp.selected];
+  const models = [...cmp.selected].filter((id) => catalog.has(id));
   if (!models.length) { alert("Tick at least one model."); return; }
   const from = parseMmSs(el.cmpStart.value);
   if (from == null) { alert("Start time should look like 12:30 (minutes:seconds)."); el.cmpStart.focus(); return; }
@@ -959,7 +1094,7 @@ async function runComparison() {
   cmp.running = true;
   cmp.abort = new AbortController();
   const signal = cmp.abort.signal;
-  el.cmpRun.disabled = el.start.disabled = el.test.disabled = true;
+  el.cmpRun.disabled = el.start.disabled = el.test.disabled = el.retry.disabled = el.file.disabled = el.cmpFile.disabled = true;
   el.cmpCancel.hidden = false;
   el.cmpCards.innerHTML = "";
   el.cmpResults.hidden = true;
@@ -969,25 +1104,30 @@ async function runComparison() {
 
   try {
     el.cmpStatus.textContent = "Cutting the snippet…";
-    const f = await getFFmpeg();
+    const f = await getFFmpeg((m) => { el.cmpStatus.textContent = m; });
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     el.cmpStatus.textContent = "Cutting the snippet…";
     const input = await attachInput(f, file);
     let audio;
     try {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       await run(f, ["-hide_banner", "-ss", String(from), "-i", input.path, "-t", String(len), "-vn", "-ac", "1", "-ar", "16000",
         "-c:a", "libmp3lame", "-b:a", "32k", "-map_metadata", "-1", "/cmp.mp3"]);
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       audio = await f.readFile("/cmp.mp3");
       await safeDelete(f, "/cmp.mp3");
     } finally { await input.cleanup(); }
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     if (audio.length < 2000) throw new Error("No audio at that start time — is it past the end of the file?");
     const realLen = Math.round((audio.length * 8) / 32000);
+    const sharedB64 = toBase64(audio);
 
     if (cmp.audioUrl) URL.revokeObjectURL(cmp.audioUrl);
     cmp.audioUrl = URL.createObjectURL(new Blob([audio], { type: "audio/mpeg" }));
     el.cmpAudio.src = cmp.audioUrl;
     el.cmpResults.hidden = false;
 
-    const settings = { ...readSettings(), language: el.cmpLanguage.value.trim() || "Indonesian" };
+    const settings = { ...readSettings(), speakers: false, language: el.cmpLanguage.value.trim() || "Indonesian" };
     const cards = new Map(models.map((m) => [m, cmpCard(m)]));
     let finished = 0;
     const status = () => { el.cmpStatus.textContent = `Snippet ${fmtTime(from)}–${fmtTime(from + realLen)} · ${finished} of ${models.length} models done`; };
@@ -999,7 +1139,7 @@ async function runComparison() {
         const model = queue.shift();
         const card = cards.get(model);
         const meta = card.querySelector(".meta"), warn = card.querySelector(".warn"), err = card.querySelector(".err"), pre = card.querySelector("pre");
-        const piece = { audio, start: 0, end: realLen, attempts: 0, error: "" };
+        const piece = { audio, _b64: sharedB64, start: 0, end: realLen, attempts: 0, error: "" };
         const row = { model, name: (catalog.get(model) || { name: model }).name, status: "running" };
         cmp.rows.push(row);
         meta.textContent = "Transcribing…";
@@ -1012,7 +1152,9 @@ async function runComparison() {
           const loop = findLoop(r.text);
           const text = loop ? collapseLoops(r.text) : r.text;
           const words = (text.match(/\S+/g) || []).length;
-          Object.assign(row, { status: loop ? "loop" : "ok", totalS: t.totalMs / 1000, rtf: realLen / (t.totalMs / 1000), serverS: t.waitMs / 1000,
+          const totalS = t.totalMs / 1000;
+          const rtf = totalS > 0 ? realLen / totalS : 0;
+          Object.assign(row, { status: loop ? "loop" : "ok", totalS, rtf, serverS: t.waitMs / 1000,
             readS: t.readMs / 1000, attempts: t.attempts, retryS: t.retryWaitMs / 1000, provider: t.provider, words, cost: r.cost,
             outTokens: r.outTokens, reasoningTokens: r.reasoningTokens, text });
           meta.textContent = [`${row.totalS.toFixed(1)} s`, `${row.rtf.toFixed(1)}× realtime`, `${words} words`, r.cost != null ? `$${Number(r.cost).toFixed(4)}` : null].filter(Boolean).join(" · ");
@@ -1021,7 +1163,7 @@ async function runComparison() {
             ["Total", `${row.totalS.toFixed(2)} s`],
             ["Server", `${row.serverS.toFixed(2)} s (upload ${(t.uploadBytes / 1024).toFixed(0)} KB + processing)`],
             ["Download", `${row.readS.toFixed(2)} s`],
-            ["Speed", `${row.rtf.toFixed(1)}× realtime · ${(words / row.totalS).toFixed(0)} words/s`],
+            ["Speed", `${row.rtf.toFixed(1)}× realtime · ${(totalS > 0 ? words / totalS : 0).toFixed(0)} words/s`],
             ["Attempts", t.attempts > 1 ? `${t.attempts} (waited ${row.retryS.toFixed(1)} s between retries)` : "1"],
             t.provider ? ["Provider", t.provider] : null,
             r.outTokens != null ? ["Output tokens", `${r.outTokens}${r.reasoningTokens ? ` (${r.reasoningTokens} thinking)` : ""}`] : null,
@@ -1047,7 +1189,7 @@ async function runComparison() {
         finished++; status(); renderRanking(); saveLastReport();
       }
     };
-    cmp.meta = { from, realLen, language: settings.language, serial: el.cmpSerial.checked, when: new Date(), fileName: file.name };
+    cmp.meta = { from, realLen, language: settings.language, hint: settings.hint, serial: el.cmpSerial.checked, when: new Date(), fileName: file.name };
     await Promise.all(Array.from({ length: el.cmpSerial.checked ? 1 : 3 }, worker));
     if (signal.aborted) el.cmpStatus.textContent = "Cancelled";
     else el.cmpStatus.textContent += " — read them while listening to the snippet above, then tap “Use this model” on the best one.";
@@ -1056,7 +1198,7 @@ async function runComparison() {
     else el.cmpStatus.textContent = "Cancelled";
   } finally {
     cmp.running = false;
-    el.cmpRun.disabled = el.start.disabled = el.test.disabled = false;
+    el.cmpRun.disabled = el.start.disabled = el.test.disabled = el.retry.disabled = el.file.disabled = el.cmpFile.disabled = false;
     el.cmpCancel.hidden = true;
     releaseWakeLock();
   }
@@ -1079,7 +1221,10 @@ el.cmpReport.addEventListener("click", async () => {
   catch { el.cmpReport.textContent = "Couldn't copy"; }
   setTimeout(() => (el.cmpReport.textContent = "Copy report"), 2000);
 });
-el.cmpCancel.addEventListener("click", () => { cmp.abort?.abort(); });
+el.cmpCancel.addEventListener("click", () => {
+  cmp.abort?.abort();
+  if (ffmpegBusy > 0) killFFmpeg();
+});
 el.cmpAddBtn.addEventListener("click", () => {
   const id = el.cmpAdd.value.trim();
   if (!id) return;
@@ -1141,7 +1286,7 @@ function saveFile(name, text, type = "text/plain") {
   const url = URL.createObjectURL(new Blob(["\ufeff" + text.replace(/\r?\n/g, "\r\n")], { type: type + ";charset=utf-8" }));
   const a = Object.assign(document.createElement("a"), { href: url, download: name });
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 el.download.addEventListener("click", () => {
   saveFile(((job?.fileName || "transcript").replace(/\.[^.]+$/, "")) + ".txt", el.transcript.textContent);
@@ -1167,4 +1312,4 @@ try {
 } catch { /* ignore */ }
 
 // exposed for tests
-window.__transcriber = { trimOverlap, planChunks, findLoop, collapseLoops };
+window.__transcriber = { trimOverlap, planChunks, findLoop, collapseLoops, parseDuration, parseMmSs, isSttModel };

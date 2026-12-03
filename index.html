@@ -44,16 +44,16 @@
         </datalist>
       </div>
       <div>
-        <label for="model">Model</label>
+        <label for="modelSelect">Model</label>
         <select id="modelSelect"></select>
-        <input id="model" class="spaced-sm" list="models" spellcheck="false" value="google/gemini-2.5-flash" placeholder="provider/model-id" hidden>
+        <input id="model" class="spaced-sm" list="models" spellcheck="false" value="google/gemini-3.5-flash-lite" placeholder="provider/model-id" aria-label="Custom model ID" hidden>
         <datalist id="models"></datalist>
       </div>
     </div>
     <p id="modelKind" class="hint"></p>
     <label for="hint" class="spaced">Topic / vocabulary hint (optional)</label>
     <input id="hint" spellcheck="false" placeholder="e.g. Kuliah anatomi: palatum molle, musculus palatoglossus, tuba auditiva">
-    <p class="hint">Helps with rare words. Sent to Gemini as context and to transcription models that accept a prompt (GPT Transcribe, Whisper, Voxtral).</p>
+    <p class="hint">Helps with rare words. Sent to Gemini as context and to transcription models that support OpenRouter's prompt field (GPT Transcribe, Whisper, AssemblyAI, Alibaba; not diarization models).</p>
 
     <details>
       <summary>More settings</summary>
