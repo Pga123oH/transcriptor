@@ -55,7 +55,7 @@ const el = {
   speakers: $("speakers"), timestamps: $("timestamps"), hint: $("hint"),
   start: $("start"), test: $("test"), cancel: $("cancel"),
   progressCard: $("progressCard"), statusText: $("statusText"), statusPct: $("statusPct"),
-  progress: $("progress"), chunkList: $("chunkList"), error: $("error"),
+  progress: $("progress"), timeline: $("timeline"), chunkList: $("chunkList"), error: $("error"),
   resultCard: $("resultCard"), copy: $("copy"), download: $("download"), retry: $("retry"),
   transcript: $("transcript"), modelKind: $("modelKind"),
   tabs: document.querySelectorAll(".tab"),
@@ -473,6 +473,57 @@ function setStatus(text, pct) {
   if (pct != null) { el.progress.value = pct; el.statusPct.textContent = Math.round(pct) + "%"; }
 }
 
+// Line icons (lucide shapes), 14px, stroke 1.6, colored by CSS through currentColor.
+const svgIcon = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const CHUNK_ICONS = {
+  running: svgIcon('<path d="M21 12a9 9 0 1 1-6.22-8.56"/>'),
+  done: svgIcon('<path d="M20 6 9 17l-5-5"/>'),
+  warn: svgIcon('<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>'),
+  failed: svgIcon('<path d="M18 6 6 18M6 6l12 12"/>'),
+};
+const chunkState = (c) => (c.status === "done" && c.warn ? "warn" : c.status);
+
+/** The recording as one bar: a segment per chunk, sized by its length, colored by its state. */
+function renderTimeline(chunks) {
+  const n = chunks.length;
+  el.timeline.hidden = n === 0;
+  el.progress.hidden = n > 0;
+  if (!n) return;
+  const bar = el.timeline.querySelector(".tl-bar");
+  if (bar.children.length !== n) {
+    bar.replaceChildren(...chunks.map(() => document.createElement("span")));
+  }
+  // The last chunk's end is null ("to the end of the file"), so fall back to the duration.
+  const last = chunks[n - 1];
+  const endSec = last.end ?? job.duration ?? last.nominal + (job.settings?.chunkMin || 5) * 60;
+  chunks.forEach((c, i) => {
+    const seg = bar.children[i];
+    const len = (i < n - 1 ? chunks[i + 1].nominal : endSec) - c.nominal;
+    seg.className = "seg " + chunkState(c);
+    seg.style.flexGrow = String(Math.max(1, len));
+    seg.title = `${fmtTime(c.nominal)} · ${c.status}`;
+  });
+  const [from, to] = el.timeline.querySelectorAll(".tl-scale time");
+  from.textContent = fmtTime(chunks[0].nominal);
+  to.textContent = fmtTime(endSec);
+}
+
+/** Show the transcript with its [hh:mm:ss] markers in blue; textContent stays the plain transcript. */
+function showTranscript(text) {
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  for (const m of text.matchAll(/^\[\d{2}:\d{2}:\d{2}\]$/gm)) {
+    frag.append(text.slice(last, m.index));
+    const s = document.createElement("span");
+    s.className = "ts";
+    s.textContent = m[0];
+    frag.append(s);
+    last = m.index + m[0].length;
+  }
+  frag.append(text.slice(last));
+  el.transcript.replaceChildren(frag);
+}
+
 function render() {
   if (!job) return;
   const chunks = job.chunks;
@@ -480,13 +531,13 @@ function render() {
   el.chunkList.innerHTML = "";
   for (const c of chunks) {
     const li = document.createElement("li");
-    const range = `${fmtTime(c.nominal)}`;
-    const icon = { pending: "", preparing: "…", ready: "", running: "⟳", done: "✓", failed: "✗" }[c.status] || "";
-    li.textContent = `#${c.index + 1} ${range} ${icon}`.trim();
-    li.className = c.status === "done" && c.warn ? "warn" : c.status;
+    const state = chunkState(c);
+    li.innerHTML = `<span class="n">#${c.index + 1}</span><time>${fmtTime(c.nominal)}</time>${CHUNK_ICONS[state] || ""}`;
+    li.className = state;
     li.title = (c.error || c.warn || c.status) + (c.ms ? ` · ${(c.ms / 1000).toFixed(1)} s` : "");
     el.chunkList.appendChild(li);
   }
+  renderTimeline(chunks);
   const done = chunks.filter((c) => c.status === "done").length;
   const failed = chunks.filter((c) => c.status === "failed");
   const running = chunks.filter((c) => c.status === "running");
@@ -514,7 +565,7 @@ function render() {
   el.error.textContent = msgs.join("\n");
 
   el.resultCard.hidden = done === 0 && failed.length === 0;
-  el.transcript.textContent = buildTranscript();
+  showTranscript(buildTranscript());
   el.retry.hidden = job.running || failed.length === 0 || failed.some((c) => !c.audio);
   persist();
 }
@@ -712,7 +763,7 @@ async function start({ retryOnly = false, testOnly = false } = {}) {
       job.elapsedMs = performance.now() - job.t0;
       setBusy(false);
       releaseWakeLock();
-      if (job.chunks.some((c) => c.status === "done")) { el.resultCard.hidden = false; el.transcript.textContent = buildTranscript(); }
+      if (job.chunks.some((c) => c.status === "done")) { el.resultCard.hidden = false; showTranscript(buildTranscript()); }
       el.statusText.textContent = "Stopped because of an error";
       return;
     }
@@ -862,7 +913,7 @@ function cmpCard(model) {
   card.querySelector("h3").textContent = m.name;
   card.querySelector(".mid").textContent = model;
   card.querySelector('[data-act="copy"]').addEventListener("click", async (e) => {
-    try { await navigator.clipboard.writeText(card.querySelector("pre").textContent); e.target.textContent = "Copied ✓"; } catch { /* ignore */ }
+    try { await navigator.clipboard.writeText(card.querySelector("pre").textContent); e.target.textContent = "Copied"; } catch { /* ignore */ }
     setTimeout(() => (e.target.textContent = "Copy"), 1500);
   });
   card.querySelector('[data-act="use"]').addEventListener("click", () => {
@@ -1069,13 +1120,13 @@ el.cmpLastDl.addEventListener("click", () => { const r = loadLastReport(); if (r
 el.cmpLastCopy.addEventListener("click", async () => {
   const r = loadLastReport();
   if (!r) return;
-  try { await navigator.clipboard.writeText(r.text); el.cmpLastCopy.textContent = "copied ✓"; } catch { el.cmpLastCopy.textContent = "couldn't copy"; }
+  try { await navigator.clipboard.writeText(r.text); el.cmpLastCopy.textContent = "copied"; } catch { el.cmpLastCopy.textContent = "couldn't copy"; }
   setTimeout(() => (el.cmpLastCopy.textContent = "copy"), 2000);
 });
 showLastReport();
 el.cmpReport.addEventListener("click", async () => {
   const text = buildReport();
-  try { await navigator.clipboard.writeText(text); el.cmpReport.textContent = "Copied ✓ — paste it anywhere"; }
+  try { await navigator.clipboard.writeText(text); el.cmpReport.textContent = "Copied, paste it anywhere"; }
   catch { el.cmpReport.textContent = "Couldn't copy"; }
   setTimeout(() => (el.cmpReport.textContent = "Copy report"), 2000);
 });
@@ -1111,7 +1162,7 @@ el.toggleKey.addEventListener("click", () => {
 el.clearKey.addEventListener("click", () => { store.del(LS.key); el.apiKey.value = ""; });
 el.apiKey.addEventListener("change", () => store.set(LS.key, el.apiKey.value.trim()));
 for (const x of [el.hint, el.language, el.model, el.chunkMin, el.concurrency, el.bitrate, el.speakers, el.timestamps]) x.addEventListener("change", saveSettings);
-el.timestamps.addEventListener("change", () => { if (job) { job.settings.timestamps = el.timestamps.checked; el.transcript.textContent = buildTranscript(); } });
+el.timestamps.addEventListener("change", () => { if (job) { job.settings.timestamps = el.timestamps.checked; showTranscript(buildTranscript()); } });
 
 el.file.addEventListener("change", () => {
   const f = el.file.files?.[0];
@@ -1134,7 +1185,7 @@ el.copy.addEventListener("click", async () => {
     const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
     document.execCommand("copy");
   }
-  el.copy.textContent = "Copied ✓";
+  el.copy.textContent = "Copied";
   setTimeout(() => (el.copy.textContent = "Copy all"), 1500);
 });
 function saveFile(name, text, type = "text/plain") {
@@ -1156,7 +1207,7 @@ try {
   const last = JSON.parse(store.get(LS.last) || "null");
   if (last?.text) {
     el.resultCard.hidden = false;
-    el.transcript.textContent = last.text;
+    showTranscript(last.text);
     job = null;
     const note = document.createElement("p");
     note.className = "hint";

@@ -16,7 +16,7 @@ There is **no backend**. Audio is processed in the browser with ffmpeg.wasm and 
 |---|---|
 | `index.html` | The whole UI: API key, file picker, language/model, settings, progress, transcript |
 | `app.js` | All logic (ES module, no build step) |
-| `style.css` | Mobile-first styles, light/dark via `prefers-color-scheme` |
+| `style.css` | Mobile-first styles, dark only: near-black neutral surfaces, one blue. `--accent` fills the primary button; `--signal` is blue as ink for the chunk timeline and time values (mono). Keep blue out of other chrome |
 | `vendor/ffmpeg/`, `vendor/util/` | `@ffmpeg/ffmpeg@0.12.15` / `@ffmpeg/util@0.12.2` ESM files, copied verbatim from npm |
 | `vendor/core/` | `@ffmpeg/core@0.12.10` **single-threaded** ESM build (`ffmpeg-core.js` + 31 MB `.wasm`) |
 | `.github/workflows/pages.yml` | Deploys the static files to GitHub Pages on push |
