@@ -74,6 +74,8 @@ class TranscriptorTestSuite(unittest.TestCase):
         cls.wav_long = make_wav(cls.tmp / "long_420s.wav", 420)
         cls.wav_75s = make_wav(cls.tmp / "mid_75s.wav", 75)
         cls.wav_headerless = make_wav(cls.tmp / "headerless_15s.wav", 15, headerless=True)
+        cls.wav_part_a = make_wav(cls.tmp / "PTT-20261201-WA0002.wav", 75, freq=330.0)
+        cls.wav_part_b = make_wav(cls.tmp / "PTT-20261201-WA0010.wav", 75, freq=550.0)
 
         cls.server = socketserver.TCPServer(("127.0.0.1", 0), _QuietHandler)
         cls.port = cls.server.server_address[1]
@@ -459,6 +461,55 @@ class TranscriptorTestSuite(unittest.TestCase):
         finally:
             ctx.close()
 
+
+
+    def test_07_multi_file_stitching_order_and_file_header(self):
+        """Several files are joined (natural-sorted, reorderable) into one timeline; header lists file starts."""
+        ctx, page = self._new_page()
+        sizes = []
+
+        def handle_chat(route):
+            body = json.loads(route.request.post_data)
+            sizes.append(len(body["messages"][0]["content"][1]["input_audio"]["data"]))
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps({"choices": [{"message": {"content": f"bagian {len(sizes)}"}, "finish_reason": "stop"}]}))
+
+        page.route("https://openrouter.ai/api/v1/chat/completions", handle_chat)
+        try:
+            page.goto(self.base_url)
+            page.locator("#apiKey").fill("sk-or-test-key")
+            page.locator("details summary").click()
+            page.locator("#chunkMin").fill("1")
+            # picked out of order: natural sort must put WA0002 before WA0010
+            page.locator("#file").set_input_files([str(self.wav_part_b), str(self.wav_part_a)])
+            names = page.locator("#fileList .fname").all_text_contents()
+            self.assertEqual(names, ["1. PTT-20261201-WA0002.wav", "2. PTT-20261201-WA0010.wav"])
+            self.assertIn("2 files", page.locator("#fileInfo").text_content())
+            # move the second file up -> order flips
+            page.locator("#fileList li").nth(1).get_by_role("button", name="Move up").click()
+            names = page.locator("#fileList .fname").all_text_contents()
+            self.assertEqual(names, ["1. PTT-20261201-WA0010.wav", "2. PTT-20261201-WA0002.wav"])
+
+            page.locator("#start").click()
+            page.wait_for_function("() => !document.querySelector('#start').disabled && !document.querySelector('#resultCard').hidden", timeout=90000)
+            status = page.locator("#statusText").text_content()
+            transcript = page.locator("#transcript").text_content()
+            # 75 s + 75 s = 150 s at 1-min chunks -> 3 chunks
+            self.assertIn("Done — 3 chunks", status)
+            self.assertEqual(len(sizes), 3)
+            self.assertIn("1. PTT-20261201-WA0010.wav — 00:00:00", transcript)
+            self.assertIn("2. PTT-20261201-WA0002.wav — 00:01:15", transcript)
+            self.assertTrue(transcript.index("Files (start time") < transcript.index("bagian 1"))
+
+            # after a run, a new pick starts a fresh list (single file -> list hidden, no header)
+            page.locator("#file").set_input_files(str(self.wav_short))
+            self.assertTrue(page.locator("#fileList").is_hidden())
+            page.locator("#start").click()
+            page.wait_for_function("() => !document.querySelector('#start').disabled && document.querySelector('#transcript').textContent.includes('bagian 4')", timeout=60000)
+            self.assertNotIn("Files (start time", page.locator("#transcript").text_content())
+            self.assertEqual(page._test_errors, [])
+        finally:
+            ctx.close()
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,7 +52,7 @@ const LS = { key: "transcriptor:apiKey", settings: "transcriptor:settings", last
 const $ = (id) => document.getElementById(id);
 const el = {
   apiKey: $("apiKey"), toggleKey: $("toggleKey"), clearKey: $("clearKey"),
-  file: $("file"), fileInfo: $("fileInfo"),
+  file: $("file"), fileInfo: $("fileInfo"), fileList: $("fileList"),
   language: $("language"), model: $("model"), models: $("models"), modelSelect: $("modelSelect"),
   chunkMin: $("chunkMin"), concurrency: $("concurrency"), bitrate: $("bitrate"),
   speakers: $("speakers"), timestamps: $("timestamps"), hint: $("hint"),
@@ -87,6 +87,8 @@ let ffmpegBusy = 0;
 let activeLogSink = null;
 let chunkTempSeq = 0;
 let job = null; // { fileName, settings, chunks, abort, running }
+let pickedFiles = []; // ordered list of chosen audio files; several are stitched into one recording
+let pickedUsed = false; // true once a run used the list: the next pick starts a new list
 let wakeLock = null;
 
 // ---------- utils ----------
@@ -562,6 +564,10 @@ function buildTranscript() {
       else if (job.running) out.push(`${marker}…`);
     }
   }
+  if (job.fileStarts?.length > 1) {
+    out.unshift("Files (start time in this transcript):\n" +
+      job.fileStarts.map((x, i) => `${i + 1}. ${x.name} — ${fmtTime(x.start)}`).join("\n"));
+  }
   return out.join("\n\n").trim() + "\n";
 }
 
@@ -655,6 +661,7 @@ function setBusy(busy) {
   el.cmpRun.disabled = busy;
   el.file.disabled = busy;
   el.cmpFile.disabled = busy;
+  for (const b of el.fileList.querySelectorAll("button")) b.disabled = busy;
   el.cancel.hidden = !busy;
   el.retry.disabled = busy;
 }
@@ -666,18 +673,72 @@ function releaseWakeLock() { try { wakeLock?.release(); } catch { /* ignore */ }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && (job?.running || cmp.running)) requestWakeLock(); });
 
 // ---------- pipeline ----------
-async function prepareAudio(file, s, signal) {
+/**
+ * Several files: encode each to the target mono/16 kHz/CBR MP3, then join them losslessly
+ * (concat demuxer, -c copy) into /full.mp3. Returns where each file starts on the joined timeline.
+ */
+async function stitchFiles(f, files, s, signal) {
+  const parts = [];
+  const starts = [];
+  let offset = 0;
+  try {
+    for (let i = 0; i < files.length; i++) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      setStatus(`Combining file ${i + 1} of ${files.length}…`, Math.round((i / files.length) * 5));
+      const input = await attachInput(f, files[i]);
+      const part = `/part_${++chunkTempSeq}.mp3`;
+      try {
+        await run(f, ["-hide_banner", "-i", input.path, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame",
+          "-b:a", s.bitrate + "k", "-write_xing", "0", "-map_metadata", "-1", part]);
+      } finally { await input.cleanup(); }
+      parts.push(part);
+      const probe = await execWithLog(f, ["-hide_banner", "-i", part]).catch(() => ({ lines: [] }));
+      let dur = parseDuration(probe.lines);
+      if (!dur) { const d = await f.readFile(part); dur = (d.length * 8) / (s.bitrate * 1000); }
+      starts.push({ name: files[i].name, start: offset, duration: dur });
+      offset += dur;
+    }
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    setStatus("Joining files…", 5);
+    await f.writeFile("/parts.txt", parts.map((p) => `file '${p}'`).join("\n") + "\n");
+    try {
+      await run(f, ["-hide_banner", "-f", "concat", "-safe", "0", "-i", "/parts.txt", "-c", "copy", "-map_metadata", "-1", "/full.mp3"]);
+    } finally { await safeDelete(f, "/parts.txt"); }
+    return starts;
+  } finally {
+    for (const p of parts) await safeDelete(f, p);
+  }
+}
+
+async function prepareAudio(files, s, signal) {
   const f = await getFFmpeg();
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   setStatus("Reading audio file…", 0);
-  const input = await attachInput(f, file);
-  let src = input.path;
+  let input = { path: "/full.mp3", cleanup: async () => {} };
+  let src;
   let cleanupFull = null;
   let alreadyEncoded = false;
+  if (files.length > 1) {
+    try {
+      job.fileStarts = await stitchFiles(f, files, s, signal);
+    } catch (e) {
+      await safeDelete(f, "/full.mp3");
+      throw e;
+    }
+    alreadyEncoded = true;
+    cleanupFull = () => safeDelete(f, "/full.mp3");
+  } else {
+    input = await attachInput(f, files[0]);
+  }
+  src = input.path;
   try {
     // 1) duration from the container header
     const probe = await execWithLog(f, ["-hide_banner", "-i", src]).catch(() => ({ lines: [] }));
     let duration = parseDuration(probe.lines);
+    if (!duration && alreadyEncoded && job.fileStarts?.length) {
+      const last = job.fileStarts[job.fileStarts.length - 1];
+      duration = last.start + last.duration;
+    }
 
     // 2) fallback: no duration in header → convert everything once to target CBR mp3, then cut with -c copy
     if (!duration) {
@@ -781,9 +842,11 @@ async function start({ retryOnly = false, testOnly = false } = {}) {
     if (!onlyIdx.size) return;
     for (const c of onlyIdx) { c.status = "ready"; c.error = ""; }
   } else {
-    const file = el.file.files?.[0];
-    if (!file) { alert("Choose an audio file first."); return; }
-    job = { fileName: file.name, file, settings: readSettings(), chunks: [], running: true, prepDone: false, testOnly, lastPersisted: "" };
+    const files = [...pickedFiles];
+    pickedUsed = true;
+    if (!files.length) { alert("Choose an audio file first."); return; }
+    const fileName = files.length === 1 ? files[0].name : `${files[0].name} (+${files.length - 1} more)`;
+    job = { fileName, files, fileStarts: null, settings: readSettings(), chunks: [], running: true, prepDone: false, testOnly, lastPersisted: "" };
   }
 
   document.getElementById("restoredNote")?.remove();
@@ -808,7 +871,7 @@ async function start({ retryOnly = false, testOnly = false } = {}) {
       await Promise.all(Array.from({ length: s.concurrency }, () => workerLoop(s, apiKey, abort.signal, onlyIdx)));
     } else {
       job.prepDone = false;
-      const prep = prepareAudio(job.file, s, abort.signal).finally(() => { job.prepDone = true; job.wake?.(); });
+      const prep = prepareAudio(job.files, s, abort.signal).finally(() => { job.prepDone = true; job.wake?.(); });
       const workers = (async () => {
         // wait until the chunk plan exists
         while (!job.chunks.length && !job.prepDone) await new Promise((r) => { job.wake = r; setTimeout(r, 300); });
@@ -1082,7 +1145,7 @@ async function runComparison() {
   const apiKey = el.apiKey.value.trim();
   if (!apiKey) { alert("Paste your OpenRouter API key first."); el.apiKey.focus(); return; }
   store.set(LS.key, apiKey);
-  const file = el.cmpFile.files?.[0] || el.file.files?.[0];
+  const file = el.cmpFile.files?.[0] || pickedFiles[0];
   if (!file) { alert("Choose an audio file first."); return; }
   const models = [...cmp.selected].filter((id) => catalog.has(id));
   if (!models.length) { alert("Tick at least one model."); return; }
@@ -1258,13 +1321,45 @@ el.apiKey.addEventListener("change", () => store.set(LS.key, el.apiKey.value.tri
 for (const x of [el.hint, el.language, el.model, el.chunkMin, el.concurrency, el.bitrate, el.speakers, el.timestamps]) x.addEventListener("change", saveSettings);
 el.timestamps.addEventListener("change", () => { if (job) { job.settings.timestamps = el.timestamps.checked; el.transcript.textContent = buildTranscript(); } });
 
-el.file.addEventListener("change", () => {
-  const f = el.file.files?.[0];
-  if (!f) { el.fileInfo.textContent = ""; return; }
+function renderFileList() {
+  const list = el.fileList;
+  list.innerHTML = "";
+  list.hidden = pickedFiles.length < 2;
+  const total = pickedFiles.reduce((a, x) => a + x.size, 0);
   const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-  let info = `${f.name} — ${fmtBytes(f.size)}`;
-  if (mobile && f.size > 150 * 1024 * 1024) info += " · Large file for a phone; if it fails, use a desktop browser.";
+  let info = !pickedFiles.length ? "Pick one file, or several to stitch them into one recording (pick again to add more)."
+    : pickedFiles.length === 1 ? `${pickedFiles[0].name} — ${fmtBytes(total)} · pick again to add more files`
+    : `${pickedFiles.length} files, ${fmtBytes(total)} — transcribed as one recording in this order`;
+  if (mobile && total > 150 * 1024 * 1024) info += " · Large for a phone; if it fails, use a desktop browser.";
   el.fileInfo.textContent = info;
+  if (pickedFiles.length < 2) return;
+  const busy = !!job?.running || cmp.running;
+  pickedFiles.forEach((file, i) => {
+    const li = document.createElement("li");
+    const name = Object.assign(document.createElement("span"), { className: "fname", textContent: `${i + 1}. ${file.name}` });
+    const size = Object.assign(document.createElement("span"), { className: "fsize", textContent: fmtBytes(file.size) });
+    const btn = (label, title, fn, disabled) => {
+      const b = Object.assign(document.createElement("button"), { type: "button", textContent: label, title, disabled: disabled || busy });
+      b.setAttribute("aria-label", title);
+      b.addEventListener("click", () => { fn(); renderFileList(); });
+      return b;
+    };
+    const swap = (a, b) => { [pickedFiles[a], pickedFiles[b]] = [pickedFiles[b], pickedFiles[a]]; };
+    li.append(name, size,
+      btn("↑", "Move up", () => swap(i, i - 1), i === 0),
+      btn("↓", "Move down", () => swap(i, i + 1), i === pickedFiles.length - 1),
+      btn("✕", "Remove", () => pickedFiles.splice(i, 1)));
+    list.appendChild(li);
+  });
+}
+el.file.addEventListener("change", () => {
+  if (pickedUsed) { pickedFiles = []; pickedUsed = false; }
+  const added = [...(el.file.files || [])]
+    .filter((f) => !pickedFiles.some((p) => p.name === f.name && p.size === f.size && p.lastModified === f.lastModified))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+  pickedFiles.push(...added);
+  el.file.value = ""; // so the same file can be picked again after removing it
+  renderFileList();
 });
 el.start.addEventListener("click", () => start());
 el.test.addEventListener("click", () => start({ testOnly: true }));

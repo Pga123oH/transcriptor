@@ -145,3 +145,10 @@ audio { width: 100%; margin-bottom: 12px; }
 .rank th, .rank td { padding: 6px 5px; }
 
 .spaced-sm { margin-top: 8px; }
+
+.file-list { list-style: none; padding: 0; margin: 8px 0 0; border: 1px solid var(--border); border-radius: 8px; }
+.file-list li { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.file-list li:last-child { border-bottom: 0; }
+.file-list .fname { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 0.9rem; }
+.file-list .fsize { color: var(--muted); font-size: 0.8rem; flex: none; }
+.file-list button { min-height: 36px; min-width: 36px; padding: 4px 8px; flex: none; }

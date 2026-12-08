@@ -31,8 +31,9 @@
   <div id="tabMain">
   <section class="card">
     <label for="file">Audio file</label>
-    <input id="file" type="file" accept="audio/*,.m4a,.mp3,.wav,.ogg,.opus,.oga,.aac,.flac,.webm,.amr,.3gp,.mp4">
-    <p id="fileInfo" class="hint"></p>
+    <input id="file" type="file" multiple accept="audio/*,.m4a,.mp3,.wav,.ogg,.opus,.oga,.aac,.flac,.webm,.amr,.3gp,.mp4">
+    <p id="fileInfo" class="hint">Pick one file, or several to stitch them into one recording (pick again to add more).</p>
+    <ol id="fileList" class="file-list" hidden></ol>
 
     <div class="grid">
       <div>
